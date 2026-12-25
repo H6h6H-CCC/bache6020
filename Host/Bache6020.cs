@@ -498,7 +498,30 @@ internal sealed class MotorForm : Form
             }
             else if (mode == 0 && angleTarget == -1)
             {
-                commandFeedbackText.Text = "C 板未报告活动位置目标。目标可能已到达或反方向请求被忽略。";
+                if (!online)
+                {
+                    commandFeedbackText.Text = "C 板电机反馈离线，角度命令未执行。";
+                }
+                else if (!boardRunning)
+                {
+                    commandFeedbackText.Text = "电机未运行，角度命令未执行。";
+                }
+                else if (fields.Length == 8 && currentAngle >= 0)
+                {
+                    int angleDifference = Math.Abs(pendingAngleTarget - currentAngle);
+                    if (angleDifference > 180000)
+                    {
+                        angleDifference = 360000 - angleDifference;
+                    }
+
+                    commandFeedbackText.Text = angleDifference <= 1000
+                        ? "当前位置已在目标 ±1°范围内，无需额外定位。"
+                        : "C 板未进入定位模式，目标未确认。请检查当前转向是否允许到达该角度。";
+                }
+                else
+                {
+                    commandFeedbackText.Text = "C 板未进入定位模式，角度命令未执行。";
+                }
                 angleRequestPending = false;
             }
         }

@@ -22,6 +22,8 @@
 #define BACHE6020_TARGET_SLEW_RPM_S       1200.0f
 #define BACHE6020_POSITION_KP_RPM_PER_DEG 6.0f
 #define BACHE6020_POSITION_TOLERANCE_DEG  1.0f
+#define BACHE6020_STARTUP_BOOST_CURRENT   20000.0f
+#define BACHE6020_STARTUP_BOOST_MS        100U
 #define BACHE6020_ECD_PER_REV             8192.0f
 #define BACHE6020_DEG_PER_ECD             (360.0f / BACHE6020_ECD_PER_REV)
 #define BACHE6020_RX_LINE_LENGTH          64U
@@ -51,6 +53,8 @@ static volatile uint8_t g_rx_line_overflow;
 static bache6020_state_t g_state;
 static uint8_t g_fault_latched;
 static uint32_t g_last_feedback_tick;
+static uint32_t g_startup_boost_tick;
+static uint8_t g_startup_boost_active;
 static int8_t g_last_rotation_direction;
 static int8_t g_angle_direction;
 static float g_target_rpm;
@@ -184,6 +188,7 @@ static void Bache6020_ClearController(void)
     g_command_rpm = 0.0f;
     g_state.target_milli_rps = 0L;
     g_state.running = 0U;
+    g_startup_boost_active = 0U;
 }
 
 static void Bache6020_SendVoltage(int16_t voltage)
@@ -332,6 +337,8 @@ static void Bache6020_HandleLine(const char *line)
         g_state.running = 1U;
         g_state.target_milli_rps = value;
         g_target_rpm = (float)value * 0.06f;
+        g_startup_boost_tick = HAL_GetTick();
+        g_startup_boost_active = (motor.speed_rpm == 0) ? 1U : 0U;
         g_last_feedback_tick = motor.update_tick_ms;
         Bache6020_ClearPosition();
         PID_Clear(&g_speed_pid);
@@ -377,13 +384,24 @@ static void Bache6020_HandleLine(const char *line)
         current_direction = -1;
         g_last_rotation_direction = current_direction;
     }
+    else if (g_target_rpm > 0.0f)
+    {
+        /* 反馈转速为零时，以当前转速命令定向，避免沿用上次运行的方向。 */
+        current_direction = 1;
+    }
+    else if (g_target_rpm < 0.0f)
+    {
+        /* 电机静止时还没有新的速度反馈，角度定位应跟随本次启动方向。 */
+        current_direction = -1;
+    }
     else if (g_last_rotation_direction != 0)
     {
         current_direction = g_last_rotation_direction;
     }
     else
     {
-        current_direction = (g_target_rpm > 0.0f) ? 1 : -1;
+        Bache6020_UpdateStatusLine();
+        return;
     }
     angle_error_deg = Bache6020_ApplyRotationDirection(
         Bache6020_ShortestAngleError((float)value * 0.001f, current_angle_deg),
@@ -499,6 +517,8 @@ void Bache6020_Init(void)
     g_state.angle_target_mdeg = -1L;
     g_fault_latched = 0U;
     g_last_feedback_tick = 0U;
+    g_startup_boost_tick = HAL_GetTick();
+    g_startup_boost_active = 0U;
     g_led_tick = HAL_GetTick();
     g_led_red_on = 1U;
     g_last_rotation_direction = 0;
@@ -521,6 +541,7 @@ void Bache6020_Update(void)
     float voltage;
     float speed_target_rpm;
     float angle_error_deg;
+    float base_speed_rpm;
     float max_speed_rpm;
     int16_t voltage_command;
 
@@ -614,8 +635,10 @@ void Bache6020_Update(void)
         }
         else
         {
+            /* 定位速度限定在当前连续转速的 1 到 3 倍，避免目标附近降到静摩擦以下。 */
+            base_speed_rpm = (g_target_rpm >= 0.0f) ? g_target_rpm : -g_target_rpm;
+            max_speed_rpm = base_speed_rpm * 3.0f;
             speed_target_rpm = angle_error_deg * BACHE6020_POSITION_KP_RPM_PER_DEG;
-            max_speed_rpm = (g_command_rpm < 0.0f) ? -g_command_rpm : g_command_rpm;
             if (speed_target_rpm > max_speed_rpm)
             {
                 speed_target_rpm = max_speed_rpm;
@@ -624,10 +647,39 @@ void Bache6020_Update(void)
             {
                 speed_target_rpm = -max_speed_rpm;
             }
+            if ((g_angle_direction > 0) && (speed_target_rpm < base_speed_rpm))
+            {
+                speed_target_rpm = base_speed_rpm;
+            }
+            else if ((g_angle_direction < 0) && (speed_target_rpm > -base_speed_rpm))
+            {
+                speed_target_rpm = -base_speed_rpm;
+            }
         }
     }
 
     voltage = PID_Update(&g_speed_pid, speed_target_rpm, (float)motor.speed_rpm);
+    if (g_startup_boost_active != 0U)
+    {
+        if ((motor.speed_rpm != 0) ||
+            ((uint32_t)(now_ms - g_startup_boost_tick) >=
+             BACHE6020_STARTUP_BOOST_MS))
+        {
+            g_startup_boost_active = 0U;
+        }
+        else if ((speed_target_rpm > 0.0f) &&
+                 (voltage < BACHE6020_STARTUP_BOOST_CURRENT))
+        {
+            /* 静止起步时短暂提高正向电流，帮助电机越过静摩擦。 */
+            voltage = BACHE6020_STARTUP_BOOST_CURRENT;
+        }
+        else if ((speed_target_rpm < 0.0f) &&
+                 (voltage > -BACHE6020_STARTUP_BOOST_CURRENT))
+        {
+            /* 反向起步使用相同的短时电流补偿。 */
+            voltage = -BACHE6020_STARTUP_BOOST_CURRENT;
+        }
+    }
     if (voltage > BACHE6020_VOLTAGE_LIMIT)
     {
         voltage = BACHE6020_VOLTAGE_LIMIT;

@@ -18,7 +18,11 @@ cmake --preset Debug
 cmake --build --preset Debug
 ```
 
-固件文件位于 `build/Debug/bache6020.hex`。也可以用 CubeProgrammer 通过 ST-Link 下载 HEX。
+固件文件位于 `build/Debug/bache6020.hex`。通过 CMSIS-DAP 下载时，在项目根目录运行：
+
+```powershell
+openocd -f interface/cmsis-dap.cfg -f target/stm32f4x.cfg -c "program build/Debug/bache6020.hex verify reset exit"
+```
 
 ## 使用上位机
 
@@ -39,6 +43,8 @@ USB 断开或上位机关闭时，电机继续按最后有效指令运行。重�
 | `STATUS` | 请求当前状态 |
 
 角度定位只在目标位于当前转动方向时接受。若角度处于反方向，C 板忽略该命令。定位误差进入 ±1° 后或编码器沿当前方向越过目标后，C 板恢复原有转速闭环。
+
+定位段目标转速在启动时设定的连续转速与其 3 倍之间变化，接近目标时保持连续转速，避免减速过度后停转。定位结束后继续按启动时设定的连续转速运行。
 
 C 板状态格式如下，角度目标为 `-1` 时表示当前没有角度定位任务。
 
